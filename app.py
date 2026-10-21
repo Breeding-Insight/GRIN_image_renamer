@@ -28,12 +28,16 @@ log.info("torch threads %d | os.cpu_count %s | usable CPUs %s",
          torch.get_num_threads(), os.cpu_count(),
          len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else "n/a")
 
+# skip reloading the model on page reload, saves time and resources
 if gr.NO_RELOAD:
     MODEL = YOLO("qr_yolo26m_0.pt")
 
 UPLOAD_DIR = tempfile.mkdtemp(prefix="grin_uploads_")
 PREVIEW_DIR = tempfile.mkdtemp(prefix="grin_previews_")
 PREVIEW_MAX_SIZE = 1280
+BI_TEAL = "#007680"
+BI_TEAL_HOVER = "#00646d"
+FONT_HEAD = '<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@700&display=swap" rel="stylesheet">'
 
 # bunch of custom CSS to adjust UI appearance
 css = """
@@ -65,9 +69,6 @@ css = """
 }
 """
 
-BI_TEAL = "#007680"
-BI_TEAL_HOVER = "#00646d"
-
 bi_theme = gr.themes.Default(
     font=gr.themes.GoogleFont("Lato"),
     primary_hue="teal",
@@ -80,15 +81,17 @@ bi_theme = gr.themes.Default(
     button_primary_border_color_hover=BI_TEAL_HOVER,
     button_primary_text_color="white",
     )
+
 # Gradio has no light-only option, so copy every light-mode theme value onto
-# its *_dark counterpart; dark mode then renders identically to light mode.
+# its *_dark counterpart to enforce light mode color theming
 bi_theme.set(**{
     name: getattr(bi_theme, name.removesuffix("_dark"))
     for name in vars(bi_theme)
     if name.endswith("_dark")
 })
 
-# create a separator dictionary that we can reuse, instead of 
+# create a separator dictionary that we can reuse
+# instead of hard-coding choices into gr.Radio elements
 SEPARATORS = [{"string":"_",
                "label":"Underscore ( _ )"},
                {"string":"-",
@@ -105,6 +108,7 @@ EXTENSIONS = [".jpg", ".JPG", ".jpeg", ".JPEG", ".png", ".PNG"]
 PIL_FORMATS = {".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG"}
 
 TABLE_COLUMNS = ["Original filename", "QRs\ndetected", "QRs\nparsed", "Parsed text", "New filename"]
+
 
 def toggle_custom(choice):
     return gr.Textbox(visible=(choice == "Custom"))
@@ -551,7 +555,7 @@ with gr.Blocks(title="QR Image Renamer") as demo:
             row_count=(0, "fixed"),  # rows come only from uploads; hides the add-row controls
         )
     with gr.Row(): # Image viewer
-        preview = gr.Image(label="Image preview", type="filepath", height=800)
+        preview = gr.Image(label="Image preview", type="pil", height=800)
     with gr.Accordion(label="Download", elem_classes=["spaced", "padded-accordion"]): # Settings dropdown
         with gr.Row():
             with gr.Column(scale=0, min_width=400):
@@ -610,9 +614,12 @@ with gr.Blocks(title="QR Image Renamer") as demo:
         outputs=[download_btn],
     )
 
+<<<<<<< HEAD
     demo.load(fn=show_system_info, inputs=None, outputs=None)
 
 FONT_HEAD = '<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@700&display=swap" rel="stylesheet">'
+=======
+>>>>>>> 113df73 (minor flow edits for clarity)
 
 # ASGI entry point for production servers, e.g. `hypercorn app:server`
 server = gr.mount_gradio_app(FastAPI(), demo, path="/", css=css, head=FONT_HEAD, theme=bi_theme)
