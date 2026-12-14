@@ -614,12 +614,7 @@ with gr.Blocks(title="QR Image Renamer") as demo:
         outputs=[download_btn],
     )
 
-<<<<<<< HEAD
     demo.load(fn=show_system_info, inputs=None, outputs=None)
-
-FONT_HEAD = '<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@700&display=swap" rel="stylesheet">'
-=======
->>>>>>> 113df73 (minor flow edits for clarity)
 
 # ASGI entry point for production servers, e.g. `hypercorn app:server`
 server = gr.mount_gradio_app(FastAPI(), demo, path="/", css=css, head=FONT_HEAD, theme=bi_theme)
