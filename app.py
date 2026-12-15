@@ -1,5 +1,9 @@
+import asyncio
+import hashlib
+import html
 import os
 import tempfile
+import threading
 import shutil
 import re
 import time
@@ -12,6 +16,8 @@ import torch
 from fastapi import FastAPI
 from PIL import Image, ImageOps
 from ultralytics import YOLO
+
+import auth
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -32,8 +38,8 @@ log.info("torch threads %d | os.cpu_count %s | usable CPUs %s",
 if gr.NO_RELOAD:
     MODEL = YOLO("qr_yolo26m_0.pt")
 
-UPLOAD_DIR = tempfile.mkdtemp(prefix="grin_uploads_")
-PREVIEW_DIR = tempfile.mkdtemp(prefix="grin_previews_")
+SESSIONS_DIR = tempfile.mkdtemp(prefix="grin_sessions_")
+SESSION_IDLE_SECONDS = 60 * 60  # the INFO text in the UI promises one hour
 PREVIEW_MAX_SIZE = 1280
 BI_TEAL = "#007680"
 BI_TEAL_HOVER = "#00646d"
@@ -136,11 +142,53 @@ def _resolve_separator(index, custom_text, default="_"):
     return entry["string"]
 
 
-def _preview_path(filename):
+def _session_dir(request):
+    """Return this browser session's private folder, creating it if needed and marking it as in use.
+
+    Keeps users from seeing or overwriting each other's images when filenames match.
+    """
+    key = hashlib.sha256(f"{request.username}|{request.session_hash}".encode()).hexdigest()
+    session_dir = os.path.join(SESSIONS_DIR, key)
+    for subdir in ("uploads", "previews"):
+        os.makedirs(os.path.join(session_dir, subdir), exist_ok=True)
+    os.utime(session_dir)
+    return session_dir
+
+
+def _upload_path(session_dir, filename):
+    # basename() because table contents come back from the browser and can't be trusted as paths
+    return os.path.join(session_dir, "uploads", os.path.basename(filename))
+
+
+def _uploads_expired(session_dir, df):
+    """Warn and return True if any of the table's images have been deleted since they were uploaded."""
+    if all(os.path.exists(_upload_path(session_dir, str(f))) for f in df["Original filename"]):
+        return False
+    gr.Warning("Your images were deleted after an hour of inactivity. Please upload them again.")
+    return True
+
+
+def _delete_idle_sessions():
+    """Delete the folders of sessions that have been idle for too long."""
+    for entry in os.scandir(SESSIONS_DIR):
+        if time.time() - entry.stat().st_mtime > SESSION_IDLE_SECONDS:
+            shutil.rmtree(entry.path, ignore_errors=True)
+
+
+def _session_cleanup_loop():
+    while True:
+        time.sleep(60)
+        try:
+            _delete_idle_sessions()
+        except OSError:
+            log.exception("Session cleanup failed")
+
+
+def _preview_path(session_dir, filename):
     """Return a cached, downsized JPEG preview of an uploaded image, creating it on first use."""
-    preview = os.path.join(PREVIEW_DIR, f"{filename}.jpg")
+    preview = os.path.join(session_dir, "previews", f"{os.path.basename(filename)}.jpg")
     if not os.path.exists(preview):
-        with Image.open(os.path.join(UPLOAD_DIR, filename)) as img:
+        with Image.open(_upload_path(session_dir, filename)) as img:
             # draft() lets JPEGs decode directly at reduced scale, which is much faster
             img.draft("RGB", (PREVIEW_MAX_SIZE, PREVIEW_MAX_SIZE))
             img = ImageOps.exif_transpose(img).convert("RGB")
@@ -149,55 +197,62 @@ def _preview_path(filename):
     return preview
 
 
-def handle_upload(files):
-    """Copy uploaded files to temp dir; return dataframe + first image preview."""
+def handle_upload(files, request: gr.Request):
+    """Copy uploaded files to the session's folder; return dataframe + first image preview."""
     empty_df = pd.DataFrame(columns=TABLE_COLUMNS)
     if not files:
         return empty_df, None, None, "### 0 image(s) uploaded", {}
 
+    session_dir = _session_dir(request)
     rows = []
     for f in sorted(files, key=lambda x: os.path.basename(x)):
         basename = os.path.basename(f)
-        dest = os.path.join(UPLOAD_DIR, basename)
-        shutil.copy2(f, dest)
+        shutil.copy2(f, _upload_path(session_dir, basename))
         # drop any stale preview from an earlier upload with the same filename
-        stale_preview = os.path.join(PREVIEW_DIR, f"{basename}.jpg")
+        stale_preview = os.path.join(session_dir, "previews", f"{basename}.jpg")
         if os.path.exists(stale_preview):
             os.remove(stale_preview)
         rows.append({"Original filename": basename, "QRs\ndetected": "", "QRs\nparsed": "",
                      "Parsed text": "", "New filename": ""})
 
     df = pd.DataFrame(rows, columns=TABLE_COLUMNS)
-    first_image = _preview_path(df.iloc[0]["Original filename"])
+    first_image = _preview_path(session_dir, df.iloc[0]["Original filename"])
     count_text = f"### {len(df)} image(s) uploaded"
     return df, first_image, None, count_text, {}
 
 
-def preview_selected(evt: gr.SelectData, df):
+def preview_selected(evt: gr.SelectData, df, request: gr.Request):
     """Show the image for the clicked row."""
     if df is None or df.empty:
         return None
     row_idx = evt.index[0]
     filename = df.iloc[row_idx]["Original filename"]
-    if os.path.exists(os.path.join(UPLOAD_DIR, filename)):
-        return _preview_path(filename)
+    session_dir = _session_dir(request)
+    if os.path.exists(_upload_path(session_dir, filename)):
+        return _preview_path(session_dir, filename)
     return None
 
 
 def run_pipeline(df, prefix_choice, custom_prefix, split_index, custom_split, sep_index, custom_sep,
-                 suffix_choice, custom_suffix, extension_choice, progress=gr.Progress(track_tqdm=False)):
+                 suffix_choice, custom_suffix, extension_choice, request: gr.Request,
+                 progress=gr.Progress(track_tqdm=False)):
     """Run YOLO detection on each uploaded image and count aztec_code hits."""
     if df is None or df.empty:
         gr.Info("No images to process. Upload images first.")
         return df, {}
 
     filenames = df["Original filename"].tolist()
+    session_dir = _session_dir(request)
+    if _uploads_expired(session_dir, df):
+        return df, {}
+
     qr_counts = []
     parsed_qr_counts = []
     parsed_text = []
     run_start = time.perf_counter()
     for i, filename in progress.tqdm(enumerate(filenames), total=len(filenames), desc="Running detection"):
-        path = os.path.join(UPLOAD_DIR, filename)
+        path = _upload_path(session_dir, filename)
+        os.utime(session_dir)  # a long run still counts as activity
         t0 = time.perf_counter()
         with Image.open(path) as img:
             img.load()  # force the JPEG decode here so it's timed separately from the model
@@ -308,9 +363,13 @@ def _dedupe_filename(filename, used_names):
     return candidate
 
 
-def download_renamed(df, include_mode, zip_name):
+def download_renamed(df, include_mode, zip_name, request: gr.Request):
     if df is None or df.empty:
         gr.Warning("No files are available to download.")
+        return None
+
+    session_dir = _session_dir(request)
+    if _uploads_expired(session_dir, df):
         return None
 
     include_unparsed = include_mode == "Include images with no parsed QR"
@@ -320,7 +379,7 @@ def download_renamed(df, include_mode, zip_name):
         zip_stem = zip_stem[:-4]
     zip_stem = re.sub(r"[\\/:*?\"<>|]+", "", zip_stem).strip(" .") or "renamed_images"
 
-    run_dir = tempfile.mkdtemp(prefix="grin_renamed_")
+    run_dir = tempfile.mkdtemp(prefix="renamed_", dir=session_dir)
     renamed_dir = os.path.join(run_dir, "renamed_images")
     os.makedirs(renamed_dir, exist_ok=True)
 
@@ -333,7 +392,7 @@ def download_renamed(df, include_mode, zip_name):
         if not original:
             continue
 
-        source = os.path.join(UPLOAD_DIR, original)
+        source = _upload_path(session_dir, original)
         if not os.path.exists(source):
             continue
 
@@ -424,8 +483,19 @@ def show_system_info():
     )
 
 
+def show_signed_in_user(request: gr.Request):
+    """Show who is signed in, with a sign-out link."""
+    if auth.BYPASS_ORCID_AUTH:
+        return ""
+    orcid_id = html.escape(request.username)
+    name = html.escape(request.request.session.get("user_name") or orcid_id)
+    return (f'Signed in as <a href="https://orcid.org/{orcid_id}" target="_blank">{name}</a>'
+            ' | <a href="/auth/logout">Sign out</a>')
+
+
 with gr.Blocks(title="QR Image Renamer") as demo:
     raw_qr = gr.State({})
+    signed_in = gr.HTML()
     with gr.Row():
         gr.Markdown("# Breeding Insight QR Image Renamer ", elem_classes="app-title")
     with gr.Row(): # Instructions + upload section?
@@ -474,7 +544,7 @@ with gr.Blocks(title="QR Image Renamer") as demo:
 
     with gr.Accordion(label="Filename settings", elem_classes=["spaced", "padded-accordion"]): # Settings dropdown
         with gr.Row():
-            with gr.Column(scale=0, min_width=270):
+            with gr.Column(scale=0, min_width=230):
                 splitchar = gr.Radio(
                     label="Split QR text on...",
                     info="Character(s) to use when splitting the parsed text.",
@@ -486,7 +556,7 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                 custom_splitchar = gr.Textbox(visible=False,
                                         label="Custom separator to use:")
                 splitchar.change(toggle_custom_sep, splitchar, custom_splitchar, show_progress="hidden")
-            with gr.Column(scale=0, min_width=270):
+            with gr.Column(scale=0, min_width=230):
                 separator = gr.Radio(
                     label="Rejoin QR text on...",
                     info="Character(s) to use when rejoining the elements of the QR text.",
@@ -498,7 +568,7 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                 custom_sep = gr.Textbox(visible=False,
                                         label="Custom separator to use:")
                 separator.change(toggle_custom_sep, separator, custom_sep, show_progress="hidden")
-            with gr.Column(scale=0, min_width=270):
+            with gr.Column(scale=0, min_width=230):
                 prefix = gr.Radio(
                     choices=[
                         "None",
@@ -514,7 +584,7 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                                         label="Custom prefix to use:")
                 prefix.change(toggle_custom, prefix, custom_prefix, show_progress="hidden")
 
-            with gr.Column(scale=0, min_width=270):
+            with gr.Column(scale=0, min_width=230):
                 suffix = gr.Radio(
                     choices=[
                         "None",
@@ -529,7 +599,7 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                 custom_suffix = gr.Textbox(visible=False,
                                         label="Custom suffix to use:")
                 suffix.change(toggle_custom, suffix, custom_suffix, show_progress="hidden")
-            with gr.Column(scale=0, min_width=270):
+            with gr.Column(scale=0, min_width=230):
                 extension = gr.Radio(
                     choices=[KEEP_EXTENSION] + EXTENSIONS,
                     value=KEEP_EXTENSION,
@@ -615,13 +685,27 @@ with gr.Blocks(title="QR Image Renamer") as demo:
     )
 
     demo.load(fn=show_system_info, inputs=None, outputs=None)
+    demo.load(fn=show_signed_in_user, inputs=None, outputs=signed_in, show_progress="hidden")
+
+if gr.NO_RELOAD:
+    threading.Thread(target=_session_cleanup_loop, daemon=True).start()
 
 # ASGI entry point for production servers, e.g. `hypercorn app:server`
-server = gr.mount_gradio_app(FastAPI(), demo, path="/", css=css, head=FONT_HEAD, theme=bi_theme)
+server = gr.mount_gradio_app(auth.add_auth(FastAPI()), demo, path="/", auth_dependency=auth.current_user,
+                             css=css, head=FONT_HEAD, theme=bi_theme)
 
 if __name__ == "__main__":
-    demo.launch(server_name="0.0.0.0",
-                server_port=8080,
-                css=css,
-                head=FONT_HEAD,
-                theme=bi_theme)
+    if auth.BYPASS_ORCID_AUTH:
+        # launch() serves Gradio alone, without sign-in, and supports hot reload via `gradio app.py`
+        demo.launch(server_name="0.0.0.0",
+                    server_port=8080,
+                    css=css,
+                    head=FONT_HEAD,
+                    theme=bi_theme)
+    else:
+        from hypercorn.asyncio import serve
+        from hypercorn.config import Config
+
+        config = Config()
+        config.bind = ["0.0.0.0:8080"]
+        asyncio.run(serve(server, config))
