@@ -1,2 +1,26 @@
 # GRIN_image_renamer
 A simple utility for renaming image files to upload on USDA-ARS GRIN Global
+
+
+## Authentication
+The web version of this app requires users to sign in using a valid [ORCiD](https://orcid.org/). This adds an extra layer of security and also helps Breeding Insight track usage.
+
+Any ORCID iD is accepted, and sign-ins are written to the app's log.
+
+## Deploying your own version
+
+The app won't start unless ORCiD authentication is either configured or turned off, using these environment variables:
+
+| Variable | Purpose |
+|---|---|
+| `ORCID_CLIENT_ID`, `ORCID_CLIENT_SECRET` | Credentials of your ORCID API application. Add `<app address>/auth/callback` to its redirect URIs. |
+| `SECRET_KEY` | Long random string that signs the session cookie, e.g. from `python -c "import secrets; print(secrets.token_hex(32))"`. Keep it the same across restarts and instances, or users are signed out. |
+| `PUBLIC_URL` | Address users visit, e.g. `https://renamer.example.org`. Needed behind a proxy that handles HTTPS, such as Cloud Run. |
+| `ORCID_BASE_URL` | Optional. Set to `https://sandbox.orcid.org` to test with ORCID's sandbox, which needs its own credentials. |
+| `BYPASS_ORCID_AUTH` | Set to `true` to run without sign-in, for local use. |
+
+To run locally without sign-in:
+```
+pip install -r requirements.txt
+BYPASS_ORCID_AUTH=true python app.py
+```
