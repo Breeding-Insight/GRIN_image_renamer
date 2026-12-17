@@ -1,4 +1,4 @@
-# Keep the image to what the app needs: app.py, auth.py, requirements.txt and qr_yolo26m_0.pt
+# Keep the image to what the app needs: the .py files, requirements.txt and qr_yolo26m_0.onnx
 
 # Version control and editor files
 .git
@@ -18,8 +18,9 @@
 __marimo__
 marimo_sandbox.py
 
-# Models the app doesn't load
+# Models the app doesn't load: it runs the ONNX export of qr_yolo26m_0.pt
 extra_models
+*.pt
 
 # Build files
 Dockerfile
