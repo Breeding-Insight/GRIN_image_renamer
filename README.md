@@ -24,3 +24,18 @@ To run locally without sign-in:
 pip install -r requirements.txt
 BYPASS_ORCID_AUTH=true python app.py
 ```
+
+## Session timeout
+After 10 minutes without activity, the page asks whether the user is still working. If nobody answers within 5 minutes, the session ends and the page disconnects, so Cloud Run can scale to zero. Running uploads and detection count as activity.
+
+To change the times, edit `IDLE_WARNING_SECONDS` and `IDLE_GRACE_SECONDS` in `app.py`. The pop-up itself is in `session_timeout.html`.
+
+## Model
+The app runs `qr_yolo26m_0.onnx`, an ONNX export of the YOLO model `qr_yolo26m_0.pt`, with ONNX Runtime on the CPU. Neither PyTorch nor Ultralytics is needed to run the app.
+
+After retraining, export the new model again. This needs Ultralytics, which installs PyTorch:
+```
+pip install ultralytics
+python -c "from ultralytics import YOLO; YOLO('qr_yolo26m_0.pt').export(format='onnx', imgsz=640, dynamic=True)"
+```
+Keep `dynamic=True`: it lets the model take non-square inputs, which is about 30% faster for 3:2 photos.
