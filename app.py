@@ -35,14 +35,45 @@ BI_TEAL = "#007680"
 BI_TEAL_HOVER = "#00646d"
 FONT_HEAD = '<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@700&display=swap" rel="stylesheet">'
 
+# Widths in pixels of the settings columns, left to right. Each accordion is made just wide enough for its columns.
+FILENAME_COLUMNS = [200, 230, 200, 200, 200]
+DOWNLOAD_COLUMNS = [400, 400]
+
+
+def _accordion_width(columns):
+    """Columns, the 16px gaps between them, and the accordion's padding (24px) and border (1px) on both sides."""
+    return sum(columns) + 16 * (len(columns) - 1) + 2 * (24 + 1)
+
+
 # bunch of custom CSS to adjust UI appearance
-css = """
+css = f"""
+#filename-settings {{ max-width: {_accordion_width(FILENAME_COLUMNS)}px; }}
+#download-settings {{ max-width: {_accordion_width(DOWNLOAD_COLUMNS)}px; }}
+""" + """
 .vertical-radio .wrap { flex-direction: column; }
-.vertical-radio [data-testid="block-info"] { font-size: 1.5rem; }
+.vertical-radio label span { font-size: 0.9375rem; }
 .label-wrap span { font-size: 1.8rem; }
 .spaced { margin-top: 2.5rem; }
-.large-label [data-testid="block-info"] { font-size: 1.5rem; }
-.info-pane { padding: 1.5rem 1.25rem; }
+/* Titles and descriptions of all settings boxes */
+.vertical-radio, .setting-text { --block-info-text-color: #52525b; }
+.vertical-radio [data-testid="block-info"],
+.setting-text [data-testid="block-info"] { font-size: 1.3rem; color: #3f3f46; }
+/* Gradio applies this twice, to the box and to the text inside it */
+.info-pane { padding: 1.125rem 1rem; }
+.info-pane h2 { font-size: 20px; margin-bottom: 8px; }
+.info-pane h2:not(:first-child) { margin-top: 16px; }
+.upload-count p { font-size: 20px; line-height: 1.3; font-weight: 600; }
+/* Table rows, including the box shown while editing a filename */
+.body-cell, .body-cell :is(.text, textarea) { font-size: 14px !important; }
+/* Wrap long table headers instead of cutting them off */
+.header-cell .text {
+    font-size: 14px;
+    line-height: 1.25;
+    text-align: left;
+    white-space: normal !important;
+}
+/* "- or -" in the upload box: Gradio's default grey is too pale to read easily */
+.or { color: #52525b !important; }
 .app-title h1 {
     font-family: "Montserrat", sans-serif;
     font-weight: 700;
@@ -50,9 +81,7 @@ css = """
     font-size: 3rem;
     color: #007680;
 }
-.padded-accordion { padding: 0.75rem; }
-.vertical-radio { --block-info-text-color: #52525b; }
-.vertical-radio [data-testid="block-info"] { color: #3f3f46; }
+.block.padded-accordion { padding: 24px; width: 100%; margin-left: 0; }
 .centered-row { justify-content: center; }
 #detect-progress .progress-bar-wrap { height: 1.5rem; }
 #detect-progress .progress-level-inner { margin: 0.75rem auto; }
@@ -232,9 +261,9 @@ def _preview_path(session_dir, filename):
 
 def handle_upload(files, request: gr.Request):
     """Add uploaded files to the session's folder; return dataframe + first image preview."""
-    empty_df = pd.DataFrame(columns=TABLE_COLUMNS)
     if not files:
-        return empty_df, None, None, "### 0 image(s) uploaded", {}
+        empty_df = pd.DataFrame(columns=TABLE_COLUMNS)
+        return gr.update(value=empty_df, visible=False), gr.update(value=None, visible=False), None, "0 image(s) uploaded", {}
 
     session_dir = _session_dir(request)
     rows = []
@@ -257,8 +286,8 @@ def handle_upload(files, request: gr.Request):
 
     df = pd.DataFrame(rows, columns=TABLE_COLUMNS)
     first_image = _preview_path(session_dir, df.iloc[0]["Original filename"])
-    count_text = f"### {len(df)} image(s) uploaded"
-    return df, first_image, None, count_text, {}
+    count_text = f"{len(df)} image(s) uploaded"
+    return gr.update(value=df, visible=True), gr.update(value=first_image, visible=True), None, count_text, {}
 
 
 def preview_selected(evt: gr.SelectData, df, request: gr.Request):
@@ -551,14 +580,14 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                 type="filepath",
                 show_label=False,
             )
-            upload_count = gr.Markdown("### 0 image(s) uploaded")
+            upload_count = gr.Markdown("0 image(s) uploaded", elem_classes="upload-count")
             run_btn = gr.Button("Start Detection", variant="primary")
             # Empty placeholder that hosts the detection progress bar
             detect_progress = gr.Markdown("", min_height=120, elem_id="detect-progress")
         with gr.Column(scale=7):
             gr.Markdown( 
                 """
-                ### INSTRUCTIONS
+                ## INSTRUCTIONS
                 1. Upload your image(s) at left and hit **Start Detection** to begin the
                 QR detection and reading process.
                 2. Adjust your settings to tell the app how to construct file names .
@@ -567,7 +596,7 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                 4. When ready, hit **Prepare Download** to generate a .zip of the renamed images,
                 then hit **Download Renamed Images** to save them to your computer.
 
-                ### INFO
+                ## INFO
                 This app was created by [Breeding Insight](https://breedinginsight.org/),
                 a USDA-funded initiative based at University of Florida. It is licensed under the open-source
                 [Apache 2.0 License](https://www.apache.org/licenses/LICENSE-2.0.txt).
@@ -587,9 +616,9 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                 elem_classes="info-pane",
             )
 
-    with gr.Accordion(label="Filename settings", elem_classes=["spaced", "padded-accordion"]): # Settings dropdown
+    with gr.Accordion(label="Filename settings", elem_id="filename-settings", elem_classes=["spaced", "padded-accordion"]): # Settings dropdown
         with gr.Row():
-            with gr.Column(scale=0, min_width=230):
+            with gr.Column(scale=0, min_width=FILENAME_COLUMNS[0]):
                 splitchar = gr.Radio(
                     label="Split QR text on...",
                     info="Character(s) to use when splitting the parsed text.",
@@ -601,7 +630,7 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                 custom_splitchar = gr.Textbox(visible=False,
                                         label="Custom separator to use:")
                 splitchar.change(toggle_custom_sep, splitchar, custom_splitchar, show_progress="hidden")
-            with gr.Column(scale=0, min_width=230):
+            with gr.Column(scale=0, min_width=FILENAME_COLUMNS[1]):
                 separator = gr.Radio(
                     label="Rejoin QR text on...",
                     info="Character(s) to use when rejoining the elements of the QR text.",
@@ -613,7 +642,7 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                 custom_sep = gr.Textbox(visible=False,
                                         label="Custom separator to use:")
                 separator.change(toggle_custom_sep, separator, custom_sep, show_progress="hidden")
-            with gr.Column(scale=0, min_width=230):
+            with gr.Column(scale=0, min_width=FILENAME_COLUMNS[2]):
                 prefix = gr.Radio(
                     choices=[
                         "None",
@@ -629,7 +658,7 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                                         label="Custom prefix to use:")
                 prefix.change(toggle_custom, prefix, custom_prefix, show_progress="hidden")
 
-            with gr.Column(scale=0, min_width=230):
+            with gr.Column(scale=0, min_width=FILENAME_COLUMNS[3]):
                 suffix = gr.Radio(
                     choices=[
                         "None",
@@ -644,7 +673,7 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                 custom_suffix = gr.Textbox(visible=False,
                                         label="Custom suffix to use:")
                 suffix.change(toggle_custom, suffix, custom_suffix, show_progress="hidden")
-            with gr.Column(scale=0, min_width=230):
+            with gr.Column(scale=0, min_width=FILENAME_COLUMNS[4]):
                 extension = gr.Radio(
                     choices=[KEEP_EXTENSION] + EXTENSIONS,
                     value=KEEP_EXTENSION,
@@ -665,15 +694,16 @@ with gr.Blocks(title="QR Image Renamer") as demo:
             datatype=["str", "number", "number", "str", "str"],
             interactive=True,
             max_height=550,
-            column_widths=["30%", "8%", "8%", "24%", "30%"],
+            column_widths=["28%", "11%", "11%", "22%", "28%"],
             static_columns=[0, 1, 2, 3],
             row_count=(0, "fixed"),  # rows come only from uploads; hides the add-row controls
+            visible=False,  # shown on upload; an empty table causes accessibility errors
         )
     with gr.Row(): # Image viewer
-        preview = gr.Image(label="Image preview", type="pil", height=800)
-    with gr.Accordion(label="Download", elem_classes=["spaced", "padded-accordion"]): # Settings dropdown
+        preview = gr.Image(label="Image preview", type="pil", height=800, visible=False)  # shown on upload
+    with gr.Accordion(label="Download", elem_id="download-settings", elem_classes=["spaced", "padded-accordion"]): # Settings dropdown
         with gr.Row():
-            with gr.Column(scale=0, min_width=400):
+            with gr.Column(scale=0, min_width=DOWNLOAD_COLUMNS[0]):
                 include_unparsed = gr.Radio(
                     label="Unreadable QRs",
                     info="Should images with no detectable or readable QR code be included (with their original filename) in the final download?",
@@ -684,15 +714,16 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                     value="Include images with no parsed QR",
                     elem_classes="vertical-radio",
                 )
-            with gr.Column():
+            with gr.Column(scale=0, min_width=DOWNLOAD_COLUMNS[1]):
                 download_zip_name = gr.Textbox(
                     label="Output .zip name",
                     info="Filename to use for the final .zip file of renamed images.",
                     placeholder="renamed_images",
                     type="text",
-                    elem_classes="large-label",
+                    elem_classes="setting-text",
                 )
-            with gr.Column():
+        with gr.Row(elem_classes="centered-row"):
+            with gr.Column(scale=0, min_width=400):
                 prepare_btn = gr.Button("Prepare Download", variant="primary")
                 download_btn = gr.DownloadButton("Download Renamed Images", variant="primary", visible=False)
 
