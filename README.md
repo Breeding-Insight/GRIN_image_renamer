@@ -25,6 +25,11 @@ pip install -r requirements.txt
 BYPASS_ORCID_AUTH=true python app.py
 ```
 
+## Session timeout
+After 10 minutes without activity, the page asks whether the user is still working. If nobody answers within 5 minutes, the session ends and the page disconnects, so Cloud Run can scale to zero. Running uploads and detection count as activity.
+
+To change the times, edit `IDLE_WARNING_SECONDS` and `IDLE_GRACE_SECONDS` in `app.py`. The pop-up itself is in `session_timeout.html`.
+
 ## Model
 The app runs `qr_yolo26m_0.onnx`, an ONNX export of the YOLO model `qr_yolo26m_0.pt`, with ONNX Runtime on the CPU. Neither PyTorch nor Ultralytics is needed to run the app.
 

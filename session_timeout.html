@@ -1,0 +1,101 @@
+<!-- Ends a session nobody is using, so Cloud Run can scale to zero. Added to the page <head> by app.py,
+     which calls startSession() on load. While a session is active, an open connection to the server stops
+     Cloud Run treating the instance as idle. -->
+<style>
+#session-dialog {
+    max-width: 30rem;
+    margin: auto;
+    padding: 2rem;
+    border: none;
+    border-radius: 8px;
+    background: white;
+    color: #27272a;
+    font-family: Lato, sans-serif;
+    font-size: 16px;
+    line-height: 1.5;
+    text-align: center;
+}
+#session-dialog::backdrop { background: rgba(12, 50, 55, 0.75); }
+#session-dialog h2 { margin: 0 0 0.75rem; font-size: 24px; font-weight: 700; }
+#session-dialog p { margin: 0 0 1.5rem; }
+#session-dialog button {
+    padding: 0.625rem 1.5rem;
+    border: none;
+    border-radius: 6px;
+    background: #007680;
+    color: white;
+    font: inherit;
+    font-weight: 700;
+    cursor: pointer;
+}
+#session-dialog button:hover { background: #00646d; }
+#session-dialog button:focus-visible { outline: 3px solid #0C3237; outline-offset: 2px; }
+</style>
+<script>
+function startSession({key, idle_seconds, grace_seconds}) {
+    const pageTitle = document.title;
+    const connection = new EventSource(`/session/keepalive/${key}`);  // reconnects by itself when cut off
+    let lastActive = Date.now();
+    let ended = false;
+
+    const dialog = document.createElement("dialog");
+    dialog.id = "session-dialog";
+    dialog.setAttribute("role", "alertdialog");
+    dialog.setAttribute("aria-labelledby", "session-title");
+    dialog.setAttribute("aria-describedby", "session-text");
+    dialog.innerHTML = `
+        <h2 id="session-title">Are you still working?</h2>
+        <p id="session-text">Your session will end in <strong id="session-countdown"></strong>.
+        Uploaded images and unsaved results will be lost.</p>
+        <button type="button">Keep working</button>`;
+    document.body.append(dialog);
+    const button = dialog.querySelector("button");
+
+    const active = () => { if (!dialog.open) lastActive = Date.now(); };
+    for (const event of ["pointerdown", "pointermove", "keydown", "wheel", "touchmove"]) {
+        addEventListener(event, active, {capture: true, passive: true});
+    }
+    // Progress bars and results change the page, so a long upload or detection run also counts as activity.
+    // Unlike user activity, it also closes the warning.
+    const pageChanges = new MutationObserver(() => {
+        lastActive = Date.now();
+        if (dialog.open) dialog.close();
+    });
+    pageChanges.observe(document.querySelector("gradio-app") ?? document.querySelector(".gradio-container"),
+                        {subtree: true, childList: true, characterData: true});
+
+    // Runs after the button, the Escape key or page activity closes the dialog
+    dialog.addEventListener("close", () => {
+        if (ended) return dialog.showModal();
+        lastActive = Date.now();
+        document.title = pageTitle;
+    });
+
+    function endSession() {
+        ended = true;
+        clearInterval(timer);
+        pageChanges.disconnect();
+        connection.close();
+        document.title = `Session ended - ${pageTitle}`;
+        dialog.querySelector("h2").textContent = "Session ended";
+        dialog.querySelector("p").textContent = "Your session ended because there was no activity.";
+        button.textContent = "Start a new session";
+        if (!dialog.open) dialog.showModal();
+    }
+
+    // Compares clock times rather than counting ticks, as browsers slow down timers in background tabs
+    function check() {
+        const idle = (Date.now() - lastActive) / 1000;
+        const left = Math.ceil(idle_seconds + grace_seconds - idle);
+        if (left <= 0) return endSession();
+        if (idle < idle_seconds) return;
+        const countdown = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+        dialog.querySelector("#session-countdown").textContent = countdown;
+        document.title = `(${countdown}) Are you still working?`;
+        if (!dialog.open) dialog.showModal();
+    }
+
+    button.addEventListener("click", () => ended ? location.reload() : dialog.close());
+    const timer = setInterval(check, 1000);
+}
+</script>

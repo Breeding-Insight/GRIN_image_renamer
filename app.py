@@ -16,7 +16,8 @@ import gradio as gr
 import onnxruntime
 import pandas as pd
 import psutil
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from PIL import Image, ImageOps
 
 import auth
@@ -29,11 +30,21 @@ logging.getLogger("httpx").setLevel(logging.WARNING)  # hide Gradio's telemetry/
 
 MODEL_PATH = "qr_yolo26m_0.onnx"
 SESSIONS_DIR = tempfile.mkdtemp(prefix="grin_sessions_")
-SESSION_IDLE_SECONDS = 60 * 60  # the INFO text in the UI promises one hour
+SESSION_IDLE_SECONDS = 60 * 60  # uploads are deleted this long after their session ends
+
+# Without activity, the page asks whether the user is still working, then ends the session
+# after the grace period. See session_timeout.html.
+IDLE_WARNING_SECONDS = 10 * 60
+IDLE_GRACE_SECONDS = 5 * 60
+# Each keep-alive connection ends before Cloud Run's default 5 minute request timeout; the page then opens another
+KEEPALIVE_SECONDS = 4 * 60
+KEEPALIVE_PING_SECONDS = 15
 PREVIEW_MAX_SIZE = 1280
 BI_TEAL = "#007680"
 BI_TEAL_HOVER = "#00646d"
 FONT_HEAD = '<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@700&display=swap" rel="stylesheet">'
+with open("session_timeout.html") as f:
+    PAGE_HEAD = FONT_HEAD + f.read()
 
 # Widths in pixels of the settings columns, left to right. Each accordion is made just wide enough for its columns.
 FILENAME_COLUMNS = [200, 230, 200, 200, 200]
@@ -64,7 +75,7 @@ css = f"""
 .info-pane h2:not(:first-child) { margin-top: 16px; }
 .upload-count p { font-size: 20px; line-height: 1.3; font-weight: 600; }
 /* Table rows, including the box shown while editing a filename */
-.body-cell, .body-cell :is(.text, textarea) { font-size: 14px !important; }
+.body-cell, .body-cell :is(.text, textarea) { font-size: 12px !important; }
 /* Wrap long table headers instead of cutting them off */
 .header-cell .text {
     font-size: 14px;
@@ -219,8 +230,34 @@ def _uploads_expired(session_dir, df):
     """Warn and return True if any of the table's images have been deleted since they were uploaded."""
     if all(os.path.exists(_upload_path(session_dir, str(f))) for f in df["Original filename"]):
         return False
-    gr.Warning("Your images were deleted after an hour of inactivity. Please upload them again.")
+    gr.Warning("Your images are no longer on the server. Please upload them again.")
     return True
+
+
+def start_session(request: gr.Request):
+    """Settings for startSession() in session_timeout.html."""
+    return {"key": os.path.basename(_session_dir(request)),
+            "idle_seconds": IDLE_WARNING_SECONDS,
+            "grace_seconds": IDLE_GRACE_SECONDS}
+
+
+async def keepalive(key: str, request: Request):
+    """Hold a connection open while a page is in use, and keep its session's folder from being deleted."""
+    if auth.current_user(request) is None:
+        raise HTTPException(401)
+    if not re.fullmatch("[0-9a-f]{64}", key):
+        raise HTTPException(404)
+    session_dir = os.path.join(SESSIONS_DIR, key)
+
+    async def pings():
+        yield "retry: 1000\n\n"  # how long the browser waits before reconnecting, in ms
+        for _ in range(KEEPALIVE_SECONDS // KEEPALIVE_PING_SECONDS):
+            if os.path.exists(session_dir):
+                os.utime(session_dir)
+            yield ": ping\n\n"
+            await asyncio.sleep(KEEPALIVE_PING_SECONDS)
+
+    return StreamingResponse(pings(), media_type="text/event-stream", headers={"Cache-Control": "no-store"})
 
 
 def _delete_idle_sessions():
@@ -568,7 +605,9 @@ log.info("onnxruntime %s | usable CPUs %d | memory %.1f GB | %d images processed
 
 
 with gr.Blocks(title="QR Image Renamer") as demo:
-    raw_qr = gr.State({})
+    # Kept in the browser: gr.State can expire on the server while the user is still editing
+    raw_qr = gr.JSON({}, visible=False)
+    session = gr.JSON(visible=False)
     signed_in = gr.HTML()
     with gr.Row():
         gr.Markdown("# Breeding Insight QR Image Renamer ", elem_classes="app-title")
@@ -596,7 +635,7 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                 4. When ready, hit **Prepare Download** to generate a .zip of the renamed images,
                 then hit **Download Renamed Images** to save them to your computer.
 
-                ## INFO
+                ## ABOUT
                 This app was created by [Breeding Insight](https://breedinginsight.org/),
                 a USDA-funded initiative based at University of Florida. It is licensed under the open-source
                 [Apache 2.0 License](https://www.apache.org/licenses/LICENSE-2.0.txt).
@@ -604,8 +643,8 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                 it to fit your own program's needs, please visit the app's
                 [Github page](https://github.com/tyrwh/GRIN_image_renamer).
 
-                **All data uploaded to the web version of this app is temporary.** Images and any associated data
-                are saved in temporary storage and deleted after it has been dormant for one hour.
+                **This service goes idle after 15 minutes of inactivity.** This helps us save on hosting costs.
+                After 10 minutes of inactivity, you will be given a 5-minute warning. 
                 
                 For any questions or feedback,
                 please email me at [twiesnerhanks@ufl.edu](mailto:twiesnerhanks@ufl.edu).
@@ -764,6 +803,8 @@ with gr.Blocks(title="QR Image Renamer") as demo:
 
     demo.load(fn=show_system_info, inputs=None, outputs=None)
     demo.load(fn=show_signed_in_user, inputs=None, outputs=signed_in, show_progress="hidden")
+    demo.load(fn=start_session, inputs=None, outputs=session, show_progress="hidden").then(
+        fn=None, inputs=session, js="(session) => startSession(session)")
 
 if gr.NO_RELOAD:
     threading.Thread(target=_session_cleanup_loop, daemon=True).start()
@@ -772,16 +813,18 @@ if gr.NO_RELOAD:
 FOOTER_LINKS = []
 
 # ASGI entry point for production servers, e.g. `hypercorn app:server`
-server = gr.mount_gradio_app(auth.add_auth(FastAPI()), demo, path="/", auth_dependency=auth.current_user,
-                             css=css, head=FONT_HEAD, theme=bi_theme, footer_links=FOOTER_LINKS)
+web = auth.add_auth(FastAPI())
+web.add_api_route("/session/keepalive/{key}", keepalive, include_in_schema=False)
+server = gr.mount_gradio_app(web, demo, path="/", auth_dependency=auth.current_user,
+                             css=css, head=PAGE_HEAD, theme=bi_theme, footer_links=FOOTER_LINKS)
 
 if __name__ == "__main__":
-    if auth.BYPASS_ORCID_AUTH:
-        # launch() serves Gradio alone, without sign-in, and supports hot reload via `gradio app.py`
+    if auth.BYPASS_ORCID_AUTH and os.getenv("GRADIO_WATCH_DIRS"):
+        # Hot reload via `gradio app.py` needs launch(), which serves Gradio alone: no sign-in or keep-alive
         demo.launch(server_name="0.0.0.0",
                     server_port=8080,
                     css=css,
-                    head=FONT_HEAD,
+                    head=PAGE_HEAD,
                     theme=bi_theme,
                     footer_links=FOOTER_LINKS)
     else:
