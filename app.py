@@ -63,6 +63,42 @@ css = """
     order: 1;
     margin-top: 0.5rem;
 }
+/* The shadow, clipped at the top, extends the block to the sides and bottom of the page */
+.brand-footer {
+    margin-top: 3rem;
+    padding: 3rem 1rem 2rem;
+    background: #0C3237;
+    box-shadow: 0 0 0 100vmax #0C3237;
+    clip-path: inset(0 -100vmax -100vmax);
+    text-align: center;
+}
+.brand-footer .logos {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 1.75rem 3rem;
+    margin-bottom: 2rem;
+}
+.brand-footer .logos img { height: 44px; width: auto; margin: 0; }
+.brand-footer .logos img.logo-bi { height: 56px; }
+.brand-footer p { max-width: 70ch; margin: 0 auto 1.5rem; color: white; }
+"""
+
+# Let browsers load the footer logos
+gr.set_static_paths("assets")
+FOOTER_HTML = """
+<footer class="brand-footer">
+<div class="logos">
+    <img class="logo-bi" src="/gradio_api/file=assets/footer-bi-white.png" alt="Breeding Insight">
+    <img src="/gradio_api/file=assets/footer-usda-ars-white.png" alt="USDA Agricultural Research Service">
+    <img src="/gradio_api/file=assets/footer-uf-ifas-white.svg" alt="University of Florida IFAS">
+    <img src="/gradio_api/file=assets/footer-cornell-white.png" alt="Cornell University">
+</div>
+<p>Breeding Insight is funded by the U.S. Department of Agriculture (USDA) Agricultural Research Service (ARS)
+through University of Florida/IFAS. Formerly at Cornell University.</p>
+<p>&copy; 2026 Breeding Insight</p>
+</footer>
 """
 
 bi_theme = gr.themes.Default(
@@ -660,6 +696,8 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                 prepare_btn = gr.Button("Prepare Download", variant="primary")
                 download_btn = gr.DownloadButton("Download Renamed Images", variant="primary", visible=False)
 
+    gr.HTML(FOOTER_HTML)
+
     upload.upload(
         fn=handle_upload,
         inputs=[upload],
@@ -699,9 +737,12 @@ with gr.Blocks(title="QR Image Renamer") as demo:
 if gr.NO_RELOAD:
     threading.Thread(target=_session_cleanup_loop, daemon=True).start()
 
+# Hide Gradio's own links at the bottom of the page
+FOOTER_LINKS = []
+
 # ASGI entry point for production servers, e.g. `hypercorn app:server`
 server = gr.mount_gradio_app(auth.add_auth(FastAPI()), demo, path="/", auth_dependency=auth.current_user,
-                             css=css, head=FONT_HEAD, theme=bi_theme)
+                             css=css, head=FONT_HEAD, theme=bi_theme, footer_links=FOOTER_LINKS)
 
 if __name__ == "__main__":
     if auth.BYPASS_ORCID_AUTH:
@@ -710,7 +751,8 @@ if __name__ == "__main__":
                     server_port=8080,
                     css=css,
                     head=FONT_HEAD,
-                    theme=bi_theme)
+                    theme=bi_theme,
+                    footer_links=FOOTER_LINKS)
     else:
         from hypercorn.asyncio import serve
         from hypercorn.config import Config
