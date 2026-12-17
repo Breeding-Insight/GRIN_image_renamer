@@ -18,6 +18,7 @@ import pandas as pd
 import psutil
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from gradio.utils import get_upload_folder
 from PIL import Image, ImageOps
 
 import auth
@@ -29,7 +30,9 @@ log = logging.getLogger("grin")
 logging.getLogger("httpx").setLevel(logging.WARNING)  # hide Gradio's telemetry/version-check requests
 
 MODEL_PATH = "qr_yolo26m_0.onnx"
-SESSIONS_DIR = tempfile.mkdtemp(prefix="grin_sessions_")
+# Inside Gradio's own folder, so Gradio serves previews and zips from here instead of copying them first
+os.makedirs(get_upload_folder(), exist_ok=True)
+SESSIONS_DIR = tempfile.mkdtemp(prefix="grin_sessions_", dir=get_upload_folder())
 SESSION_IDLE_SECONDS = 60 * 60  # uploads are deleted this long after their session ends
 
 # Without activity, the page asks whether the user is still working, then ends the session
@@ -466,7 +469,7 @@ def download_renamed(df, include_mode, zip_name, request: gr.Request):
         zip_stem = zip_stem[:-4]
     zip_stem = re.sub(r"[\\/:*?\"<>|]+", "", zip_stem).strip(" .") or "renamed_images"
 
-    # Gradio copied any earlier zip to its own cache when it was offered for download
+    start = time.perf_counter()
     for old_run_dir in glob.glob(os.path.join(session_dir, "renamed_*")):
         shutil.rmtree(old_run_dir, ignore_errors=True)
     run_dir = tempfile.mkdtemp(prefix="renamed_", dir=session_dir)
@@ -507,7 +510,9 @@ def download_renamed(df, include_mode, zip_name, request: gr.Request):
         target_format = PIL_FORMATS.get(os.path.splitext(final_name)[1].lower())
         with Image.open(source) as img:  # reads only the header, unless the format must change
             if target_format is None or img.format == target_format:
-                archive.write(source, final_name)
+                # Not archive.write(): it copies in 8 KB pieces, which is very slow on Cloud Run
+                with open(source, "rb") as f:
+                    archive.writestr(zipfile.ZipInfo.from_file(source, final_name), f.read())
             else:
                 save_kwargs = {}
                 if "exif" in img.info:
@@ -526,6 +531,8 @@ def download_renamed(df, include_mode, zip_name, request: gr.Request):
         gr.Warning("No files matched your download settings.")
         return None
 
+    log.info("Download: %d images, %.0f MB zipped in %.1fs", copied, os.path.getsize(zip_path) / 1e6,
+             time.perf_counter() - start)
     gr.Info(f"Prepared {copied} file(s) for download ({skipped} skipped).")
     return gr.update(value=zip_path, visible=True)
 
@@ -795,10 +802,21 @@ with gr.Blocks(title="QR Image Renamer") as demo:
         outputs=[table],
     )
 
+    # Show that work is under way, and hide the last download, whose zip is about to be deleted
     prepare_btn.click(
+        fn=lambda: (gr.update(value="Preparing...", interactive=False), gr.update(visible=False)),
+        inputs=None,
+        outputs=[prepare_btn, download_btn],
+        show_progress="hidden",
+    ).then(
         fn=download_renamed,
         inputs=[table, include_unparsed, download_zip_name],
         outputs=[download_btn],
+    ).then(
+        fn=lambda: gr.update(value="Prepare Download", interactive=True),
+        inputs=None,
+        outputs=[prepare_btn],
+        show_progress="hidden",
     )
 
     demo.load(fn=show_system_info, inputs=None, outputs=None)
