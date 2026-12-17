@@ -2,3 +2,4 @@
 .gradio/
 __marimo__/
 __pycache__/
+extra_models/

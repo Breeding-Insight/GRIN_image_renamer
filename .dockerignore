@@ -1,0 +1,27 @@
+# Keep the image to what the app needs: the .py files, requirements.txt and qr_yolo26m_0.onnx
+
+# Version control and editor files
+.git
+.gitignore
+.DS_Store
+.vscode
+.idea
+
+# Local secrets, should any ever be created here
+.env
+.env.*
+
+# Python and notebook caches
+**/__pycache__
+**/*.pyc
+.gradio
+__marimo__
+marimo_sandbox.py
+
+# Models the app doesn't load: it runs the ONNX export of qr_yolo26m_0.pt
+extra_models
+*.pt
+
+# Build files
+Dockerfile
+.dockerignore

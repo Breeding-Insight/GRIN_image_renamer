@@ -1,6 +1,8 @@
 import asyncio
+import glob
 import hashlib
 import html
+import io
 import os
 import tempfile
 import threading
@@ -8,51 +10,81 @@ import shutil
 import re
 import time
 import logging
-import pyrxing
+import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import gradio as gr
+import onnxruntime
 import pandas as pd
 import psutil
-import torch
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from PIL import Image, ImageOps
-from ultralytics import YOLO
 
 import auth
+from detector import Detector
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("grin")
 logging.getLogger("httpx").setLevel(logging.WARNING)  # hide Gradio's telemetry/version-check requests
 
-DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"
-
-# Startup diagnostics: confirm GPU use and CPU thread counts in the Cloud Run logs
-log.info("torch %s | CUDA build %s | cuda available %s | device %s%s",
-         torch.__version__, torch.version.cuda, torch.cuda.is_available(), DEVICE,
-         f" ({torch.cuda.get_device_name(0)})" if DEVICE.startswith("cuda") else "")
-log.info("torch threads %d | os.cpu_count %s | usable CPUs %s",
-         torch.get_num_threads(), os.cpu_count(),
-         len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else "n/a")
-
-# skip reloading the model on page reload, saves time and resources
-if gr.NO_RELOAD:
-    MODEL = YOLO("qr_yolo26m_0.pt")
-
+MODEL_PATH = "qr_yolo26m_0.onnx"
 SESSIONS_DIR = tempfile.mkdtemp(prefix="grin_sessions_")
-SESSION_IDLE_SECONDS = 60 * 60  # the INFO text in the UI promises one hour
+SESSION_IDLE_SECONDS = 60 * 60  # uploads are deleted this long after their session ends
+
+# Without activity, the page asks whether the user is still working, then ends the session
+# after the grace period. See session_timeout.html.
+IDLE_WARNING_SECONDS = 10 * 60
+IDLE_GRACE_SECONDS = 5 * 60
+# Each keep-alive connection ends before Cloud Run's default 5 minute request timeout; the page then opens another
+KEEPALIVE_SECONDS = 4 * 60
+KEEPALIVE_PING_SECONDS = 15
 PREVIEW_MAX_SIZE = 1280
 BI_TEAL = "#007680"
 BI_TEAL_HOVER = "#00646d"
 FONT_HEAD = '<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@700&display=swap" rel="stylesheet">'
+with open("session_timeout.html") as f:
+    PAGE_HEAD = FONT_HEAD + f.read()
+
+# Widths in pixels of the settings columns, left to right. Each accordion is made just wide enough for its columns.
+FILENAME_COLUMNS = [200, 230, 200, 200, 200]
+DOWNLOAD_COLUMNS = [400, 400]
+
+
+def _accordion_width(columns):
+    """Columns, the 16px gaps between them, and the accordion's padding (24px) and border (1px) on both sides."""
+    return sum(columns) + 16 * (len(columns) - 1) + 2 * (24 + 1)
+
 
 # bunch of custom CSS to adjust UI appearance
-css = """
+css = f"""
+#filename-settings {{ max-width: {_accordion_width(FILENAME_COLUMNS)}px; }}
+#download-settings {{ max-width: {_accordion_width(DOWNLOAD_COLUMNS)}px; }}
+""" + """
 .vertical-radio .wrap { flex-direction: column; }
-.vertical-radio [data-testid="block-info"] { font-size: 1.5rem; }
+.vertical-radio label span { font-size: 0.9375rem; }
 .label-wrap span { font-size: 1.8rem; }
 .spaced { margin-top: 2.5rem; }
-.large-label [data-testid="block-info"] { font-size: 1.5rem; }
-.info-pane { padding: 1.5rem 1.25rem; }
+/* Titles and descriptions of all settings boxes */
+.vertical-radio, .setting-text { --block-info-text-color: #52525b; }
+.vertical-radio [data-testid="block-info"],
+.setting-text [data-testid="block-info"] { font-size: 1.3rem; color: #3f3f46; }
+/* Gradio applies this twice, to the box and to the text inside it */
+.info-pane { padding: 1.125rem 1rem; }
+.info-pane h2 { font-size: 20px; margin-bottom: 8px; }
+.info-pane h2:not(:first-child) { margin-top: 16px; }
+.upload-count p { font-size: 20px; line-height: 1.3; font-weight: 600; }
+/* Table rows, including the box shown while editing a filename */
+.body-cell, .body-cell :is(.text, textarea) { font-size: 12px !important; }
+/* Wrap long table headers instead of cutting them off */
+.header-cell .text {
+    font-size: 14px;
+    line-height: 1.25;
+    text-align: left;
+    white-space: normal !important;
+}
+/* "- or -" in the upload box: Gradio's default grey is too pale to read easily */
+.or { color: #52525b !important; }
 .app-title h1 {
     font-family: "Montserrat", sans-serif;
     font-weight: 700;
@@ -60,9 +92,7 @@ css = """
     font-size: 3rem;
     color: #007680;
 }
-.padded-accordion { padding: 0.75rem; }
-.vertical-radio { --block-info-text-color: #52525b; }
-.vertical-radio [data-testid="block-info"] { color: #3f3f46; }
+.block.padded-accordion { padding: 24px; width: 100%; margin-left: 0; }
 .centered-row { justify-content: center; }
 #detect-progress .progress-bar-wrap { height: 1.5rem; }
 #detect-progress .progress-level-inner { margin: 0.75rem auto; }
@@ -73,6 +103,42 @@ css = """
     order: 1;
     margin-top: 0.5rem;
 }
+/* The shadow, clipped at the top, extends the block to the sides and bottom of the page */
+.brand-footer {
+    margin-top: 3rem;
+    padding: 3rem 1rem 2rem;
+    background: #0C3237;
+    box-shadow: 0 0 0 100vmax #0C3237;
+    clip-path: inset(0 -100vmax -100vmax);
+    text-align: center;
+}
+.brand-footer .logos {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 1.75rem 3rem;
+    margin-bottom: 2rem;
+}
+.brand-footer .logos img { height: 44px; width: auto; margin: 0; }
+.brand-footer .logos img.logo-bi { height: 56px; }
+.brand-footer p { max-width: 70ch; margin: 0 auto 1.5rem; color: white; }
+"""
+
+# Let browsers load the footer logos
+gr.set_static_paths("assets")
+FOOTER_HTML = """
+<footer class="brand-footer">
+<div class="logos">
+    <img class="logo-bi" src="/gradio_api/file=assets/footer-bi-white.png" alt="Breeding Insight">
+    <img src="/gradio_api/file=assets/footer-usda-ars-white.png" alt="USDA Agricultural Research Service">
+    <img src="/gradio_api/file=assets/footer-uf-ifas-white.svg" alt="University of Florida IFAS">
+    <img src="/gradio_api/file=assets/footer-cornell-white.png" alt="Cornell University">
+</div>
+<p>Breeding Insight is funded by the U.S. Department of Agriculture (USDA) Agricultural Research Service (ARS)
+through University of Florida/IFAS. Formerly at Cornell University.</p>
+<p>&copy; 2026 Breeding Insight</p>
+</footer>
 """
 
 bi_theme = gr.themes.Default(
@@ -164,8 +230,34 @@ def _uploads_expired(session_dir, df):
     """Warn and return True if any of the table's images have been deleted since they were uploaded."""
     if all(os.path.exists(_upload_path(session_dir, str(f))) for f in df["Original filename"]):
         return False
-    gr.Warning("Your images were deleted after an hour of inactivity. Please upload them again.")
+    gr.Warning("Your images are no longer on the server. Please upload them again.")
     return True
+
+
+def start_session(request: gr.Request):
+    """Settings for startSession() in session_timeout.html."""
+    return {"key": os.path.basename(_session_dir(request)),
+            "idle_seconds": IDLE_WARNING_SECONDS,
+            "grace_seconds": IDLE_GRACE_SECONDS}
+
+
+async def keepalive(key: str, request: Request):
+    """Hold a connection open while a page is in use, and keep its session's folder from being deleted."""
+    if auth.current_user(request) is None:
+        raise HTTPException(401)
+    if not re.fullmatch("[0-9a-f]{64}", key):
+        raise HTTPException(404)
+    session_dir = os.path.join(SESSIONS_DIR, key)
+
+    async def pings():
+        yield "retry: 1000\n\n"  # how long the browser waits before reconnecting, in ms
+        for _ in range(KEEPALIVE_SECONDS // KEEPALIVE_PING_SECONDS):
+            if os.path.exists(session_dir):
+                os.utime(session_dir)
+            yield ": ping\n\n"
+            await asyncio.sleep(KEEPALIVE_PING_SECONDS)
+
+    return StreamingResponse(pings(), media_type="text/event-stream", headers={"Cache-Control": "no-store"})
 
 
 def _delete_idle_sessions():
@@ -184,9 +276,16 @@ def _session_cleanup_loop():
             log.exception("Session cleanup failed")
 
 
+def _preview_file(session_dir, filename):
+    return os.path.join(session_dir, "previews", f"{os.path.basename(filename)}.jpg")
+
+
 def _preview_path(session_dir, filename):
-    """Return a cached, downsized JPEG preview of an uploaded image, creating it on first use."""
-    preview = os.path.join(session_dir, "previews", f"{os.path.basename(filename)}.jpg")
+    """Return a cached, downsized JPEG preview of an uploaded image, creating it on first use.
+
+    Detection also saves previews, so after a run this is usually instant.
+    """
+    preview = _preview_file(session_dir, filename)
     if not os.path.exists(preview):
         with Image.open(_upload_path(session_dir, filename)) as img:
             # draft() lets JPEGs decode directly at reduced scale, which is much faster
@@ -198,18 +297,25 @@ def _preview_path(session_dir, filename):
 
 
 def handle_upload(files, request: gr.Request):
-    """Copy uploaded files to the session's folder; return dataframe + first image preview."""
-    empty_df = pd.DataFrame(columns=TABLE_COLUMNS)
+    """Add uploaded files to the session's folder; return dataframe + first image preview."""
     if not files:
-        return empty_df, None, None, "### 0 image(s) uploaded", {}
+        empty_df = pd.DataFrame(columns=TABLE_COLUMNS)
+        return gr.update(value=empty_df, visible=False), gr.update(value=None, visible=False), None, "0 image(s) uploaded", {}
 
     session_dir = _session_dir(request)
     rows = []
     for f in sorted(files, key=lambda x: os.path.basename(x)):
         basename = os.path.basename(f)
-        shutil.copy2(f, _upload_path(session_dir, basename))
+        dest = _upload_path(session_dir, basename)
+        if os.path.exists(dest):
+            os.remove(dest)
+        try:
+            # A link avoids a second copy of each image in /tmp, which Cloud Run holds in memory
+            os.link(f, dest)
+        except OSError:
+            shutil.copy2(f, dest)
         # drop any stale preview from an earlier upload with the same filename
-        stale_preview = os.path.join(session_dir, "previews", f"{basename}.jpg")
+        stale_preview = _preview_file(session_dir, basename)
         if os.path.exists(stale_preview):
             os.remove(stale_preview)
         rows.append({"Original filename": basename, "QRs\ndetected": "", "QRs\nparsed": "",
@@ -217,8 +323,8 @@ def handle_upload(files, request: gr.Request):
 
     df = pd.DataFrame(rows, columns=TABLE_COLUMNS)
     first_image = _preview_path(session_dir, df.iloc[0]["Original filename"])
-    count_text = f"### {len(df)} image(s) uploaded"
-    return df, first_image, None, count_text, {}
+    count_text = f"{len(df)} image(s) uploaded"
+    return gr.update(value=df, visible=True), gr.update(value=first_image, visible=True), None, count_text, {}
 
 
 def preview_selected(evt: gr.SelectData, df, request: gr.Request):
@@ -236,7 +342,7 @@ def preview_selected(evt: gr.SelectData, df, request: gr.Request):
 def run_pipeline(df, prefix_choice, custom_prefix, split_index, custom_split, sep_index, custom_sep,
                  suffix_choice, custom_suffix, extension_choice, request: gr.Request,
                  progress=gr.Progress(track_tqdm=False)):
-    """Run YOLO detection on each uploaded image and count aztec_code hits."""
+    """Find and read the Aztec codes in every uploaded image, several images at a time."""
     if df is None or df.empty:
         gr.Info("No images to process. Upload images first.")
         return df, {}
@@ -246,56 +352,35 @@ def run_pipeline(df, prefix_choice, custom_prefix, split_index, custom_split, se
     if _uploads_expired(session_dir, df):
         return df, {}
 
-    qr_counts = []
-    parsed_qr_counts = []
-    parsed_text = []
     run_start = time.perf_counter()
-    for i, filename in progress.tqdm(enumerate(filenames), total=len(filenames), desc="Running detection"):
-        path = _upload_path(session_dir, filename)
+    futures = {
+        POOL.submit(DETECTOR.process, _upload_path(session_dir, f), _preview_file(session_dir, f),
+                    PREVIEW_MAX_SIZE): f
+        for f in filenames
+    }
+    results = {}
+    failed = 0
+    for future in progress.tqdm(as_completed(futures), total=len(futures), desc="Running detection"):
+        filename = futures[future]
         os.utime(session_dir)  # a long run still counts as activity
-        t0 = time.perf_counter()
-        with Image.open(path) as img:
-            img.load()  # force the JPEG decode here so it's timed separately from the model
-            t_open = time.perf_counter() - t0
-            t0 = time.perf_counter()
-            r = MODEL(img, imgsz=640, conf=0.7, device=DEVICE, verbose=False)[0]
-            t_model = time.perf_counter() - t0
-            t0 = time.perf_counter()
-            retries = 0
-            count = 0
-            parse_count = 0
-            parser_results = []
-            for box in r.boxes:
-                if r.names[int(box.cls)] == "aztec_code":
-                    count += 1
-                    # try parsing the QR, 40px pad usually more than enough
-                    pad = 40
-                    x1,y1,x2,y2 = list(box.xyxy.cpu().numpy()[0])
-                    qr_crop = img.crop((x1-pad,y1-pad,x2+pad,y2+pad))
-                    rxing_result = pyrxing.read_barcode(qr_crop)
-                    if not rxing_result:
-                        retries += 1
-                        # retry on a 2x upscale in case code is small/blurry
-                        qr_crop = qr_crop.resize((qr_crop.width * 2, qr_crop.height * 2), Image.LANCZOS)
-                        rxing_result = pyrxing.read_barcode(qr_crop)
-                    if rxing_result and rxing_result.text:
-                        parse_count += 1
-                        parser_results.append(rxing_result.text)
-            t_decode = time.perf_counter() - t0
-        # r.speed is ultralytics' own split, in ms
-        log.info("%s | %dx%d | open %.0fms | model %.0fms (pre %.0f, infer %.0f, post %.0f) "
-                 "| decode %.0fms (%d codes, %d retries)",
-                 filename, img.width, img.height, t_open * 1000, t_model * 1000,
-                 r.speed["preprocess"], r.speed["inference"], r.speed["postprocess"],
-                 t_decode * 1000, count, retries)
-        if len(parser_results) > 0:
-            text = max(parser_results, key=len)
-        else:
-            text = ""
-        qr_counts.append(count)
-        parsed_qr_counts.append(parse_count)
-        parsed_text.append(text)
-    log.info("Detection run: %d images in %.1fs on %s", len(filenames), time.perf_counter() - run_start, DEVICE)
+        try:
+            result = future.result()
+        except Exception:
+            log.exception("Could not process %s", filename)
+            failed += 1
+            continue
+        results[filename] = result
+        t = result.timings_ms
+        log.info("%s | %dx%d | open %.0fms | model %.0fms | decode %.0fms (%d codes, %d retries) | preview %.0fms",
+                 filename, result.width, result.height, t["open"], t["model"], t["decode"],
+                 result.codes_found, result.retries, t.get("preview", 0))
+    log.info("Detection run: %d images in %.1fs, %d at a time", len(filenames), time.perf_counter() - run_start,
+             WORKERS)
+
+    qr_counts = [results[f].codes_found if f in results else 0 for f in filenames]
+    parsed_qr_counts = [len(results[f].texts) if f in results else 0 for f in filenames]
+    # When several codes are read, keep the longest text
+    parsed_text = [max(results[f].texts, key=len) if f in results and results[f].texts else "" for f in filenames]
     df["QRs\ndetected"] = qr_counts
     df["QRs\nparsed"] = parsed_qr_counts
     # Only show the parsed text when it's unambiguous (exactly one QR read).
@@ -303,6 +388,8 @@ def run_pipeline(df, prefix_choice, custom_prefix, split_index, custom_split, se
     raw_qr = dict(zip(filenames, parsed_text))
     df = update_filenames(df, raw_qr, prefix_choice, custom_prefix, split_index, custom_split,
                           sep_index, custom_sep, suffix_choice, custom_suffix, extension_choice)
+    if failed:
+        gr.Warning(f"{failed} image(s) could not be read. Check that they are valid image files.")
     gr.Info("Detection finished!")
     return df, raw_qr
 
@@ -379,9 +466,13 @@ def download_renamed(df, include_mode, zip_name, request: gr.Request):
         zip_stem = zip_stem[:-4]
     zip_stem = re.sub(r"[\\/:*?\"<>|]+", "", zip_stem).strip(" .") or "renamed_images"
 
+    # Gradio copied any earlier zip to its own cache when it was offered for download
+    for old_run_dir in glob.glob(os.path.join(session_dir, "renamed_*")):
+        shutil.rmtree(old_run_dir, ignore_errors=True)
     run_dir = tempfile.mkdtemp(prefix="renamed_", dir=session_dir)
-    renamed_dir = os.path.join(run_dir, "renamed_images")
-    os.makedirs(renamed_dir, exist_ok=True)
+    zip_path = os.path.join(run_dir, f"{zip_stem}.zip")
+    # Images are already compressed, so storing them as-is is much faster and barely larger
+    archive = zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED)
 
     copied = 0
     skipped = 0
@@ -413,11 +504,10 @@ def download_renamed(df, include_mode, zip_name, request: gr.Request):
             new_name = f"{new_name}{ext}"
 
         final_name = _dedupe_filename(new_name, used_names)
-        destination = os.path.join(renamed_dir, final_name)
         target_format = PIL_FORMATS.get(os.path.splitext(final_name)[1].lower())
-        with Image.open(source) as img:
+        with Image.open(source) as img:  # reads only the header, unless the format must change
             if target_format is None or img.format == target_format:
-                shutil.copy2(source, destination)
+                archive.write(source, final_name)
             else:
                 save_kwargs = {}
                 if "exif" in img.info:
@@ -425,14 +515,17 @@ def download_renamed(df, include_mode, zip_name, request: gr.Request):
                 if target_format == "JPEG":
                     img = img.convert("RGB")
                     save_kwargs["quality"] = 95
-                img.save(destination, format=target_format, **save_kwargs)
+                converted = io.BytesIO()
+                img.save(converted, format=target_format, **save_kwargs)
+                archive.writestr(final_name, converted.getvalue())
         copied += 1
+    archive.close()
 
     if copied == 0:
+        shutil.rmtree(run_dir, ignore_errors=True)
         gr.Warning("No files matched your download settings.")
         return None
 
-    zip_path = shutil.make_archive(os.path.join(run_dir, zip_stem), "zip", renamed_dir)
     gr.Info(f"Prepared {copied} file(s) for download ({skipped} skipped).")
     return gr.update(value=zip_path, visible=True)
 
@@ -473,11 +566,10 @@ def _available_memory_bytes():
 def show_system_info():
     """Pop up a toast with the resources the app can use; Gradio auto-dismisses it after 10 seconds."""
     memory_gb = _available_memory_bytes() / 1024 ** 3
-    gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "not detected"
     gr.Info(
         f"CPU cores available: {_available_cores()} | "
         f"Memory available: {memory_gb:.1f} GB | "
-        f"CUDA GPU: {gpu}",
+        f"Images processed at once: {WORKERS}",
         title="System resources",
         duration=10,
     )
@@ -493,8 +585,29 @@ def show_signed_in_user(request: gr.Request):
             ' | <a href="/auth/logout">Sign out</a>')
 
 
+# Each image being processed takes about 0.45 GB (the decoded image plus the model's working memory).
+# Keep 3 GB for everything else, such as uploads, which Cloud Run holds in memory.
+MEMORY_PER_WORKER_GB = 0.45
+MEMORY_RESERVE_GB = 3
+CORES = _available_cores()
+MEMORY_GB = _available_memory_bytes() / 1024 ** 3
+WORKERS = max(1, min(CORES, int((MEMORY_GB - MEMORY_RESERVE_GB) / MEMORY_PER_WORKER_GB)))
+
+# skip reloading the model on page reload, saves time and resources
+if gr.NO_RELOAD:
+    # One inference thread per image; parallelism comes from processing several images at once,
+    # which also spreads the JPEG decoding across cores
+    DETECTOR = Detector(MODEL_PATH, threads=1)
+    POOL = ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="detect")
+
+log.info("onnxruntime %s | usable CPUs %d | memory %.1f GB | %d images processed at once",
+         onnxruntime.__version__, CORES, MEMORY_GB, WORKERS)
+
+
 with gr.Blocks(title="QR Image Renamer") as demo:
-    raw_qr = gr.State({})
+    # Kept in the browser: gr.State can expire on the server while the user is still editing
+    raw_qr = gr.JSON({}, visible=False)
+    session = gr.JSON(visible=False)
     signed_in = gr.HTML()
     with gr.Row():
         gr.Markdown("# Breeding Insight QR Image Renamer ", elem_classes="app-title")
@@ -506,14 +619,14 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                 type="filepath",
                 show_label=False,
             )
-            upload_count = gr.Markdown("### 0 image(s) uploaded")
+            upload_count = gr.Markdown("0 image(s) uploaded", elem_classes="upload-count")
             run_btn = gr.Button("Start Detection", variant="primary")
             # Empty placeholder that hosts the detection progress bar
             detect_progress = gr.Markdown("", min_height=120, elem_id="detect-progress")
         with gr.Column(scale=7):
             gr.Markdown( 
                 """
-                ### INSTRUCTIONS
+                ## INSTRUCTIONS
                 1. Upload your image(s) at left and hit **Start Detection** to begin the
                 QR detection and reading process.
                 2. Adjust your settings to tell the app how to construct file names .
@@ -522,7 +635,7 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                 4. When ready, hit **Prepare Download** to generate a .zip of the renamed images,
                 then hit **Download Renamed Images** to save them to your computer.
 
-                ### INFO
+                ## ABOUT
                 This app was created by [Breeding Insight](https://breedinginsight.org/),
                 a USDA-funded initiative based at University of Florida. It is licensed under the open-source
                 [Apache 2.0 License](https://www.apache.org/licenses/LICENSE-2.0.txt).
@@ -530,8 +643,8 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                 it to fit your own program's needs, please visit the app's
                 [Github page](https://github.com/tyrwh/GRIN_image_renamer).
 
-                **All data uploaded to the web version of this app is temporary.** Images and any associated data
-                are saved in temporary storage and deleted after it has been dormant for one hour.
+                **This service goes idle after 15 minutes of inactivity.** This helps us save on hosting costs.
+                After 10 minutes of inactivity, you will be given a 5-minute warning. 
                 
                 For any questions or feedback,
                 please email me at [twiesnerhanks@ufl.edu](mailto:twiesnerhanks@ufl.edu).
@@ -542,9 +655,9 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                 elem_classes="info-pane",
             )
 
-    with gr.Accordion(label="Filename settings", elem_classes=["spaced", "padded-accordion"]): # Settings dropdown
+    with gr.Accordion(label="Filename settings", elem_id="filename-settings", elem_classes=["spaced", "padded-accordion"]): # Settings dropdown
         with gr.Row():
-            with gr.Column(scale=0, min_width=230):
+            with gr.Column(scale=0, min_width=FILENAME_COLUMNS[0]):
                 splitchar = gr.Radio(
                     label="Split QR text on...",
                     info="Character(s) to use when splitting the parsed text.",
@@ -556,7 +669,7 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                 custom_splitchar = gr.Textbox(visible=False,
                                         label="Custom separator to use:")
                 splitchar.change(toggle_custom_sep, splitchar, custom_splitchar, show_progress="hidden")
-            with gr.Column(scale=0, min_width=230):
+            with gr.Column(scale=0, min_width=FILENAME_COLUMNS[1]):
                 separator = gr.Radio(
                     label="Rejoin QR text on...",
                     info="Character(s) to use when rejoining the elements of the QR text.",
@@ -568,7 +681,7 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                 custom_sep = gr.Textbox(visible=False,
                                         label="Custom separator to use:")
                 separator.change(toggle_custom_sep, separator, custom_sep, show_progress="hidden")
-            with gr.Column(scale=0, min_width=230):
+            with gr.Column(scale=0, min_width=FILENAME_COLUMNS[2]):
                 prefix = gr.Radio(
                     choices=[
                         "None",
@@ -584,7 +697,7 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                                         label="Custom prefix to use:")
                 prefix.change(toggle_custom, prefix, custom_prefix, show_progress="hidden")
 
-            with gr.Column(scale=0, min_width=230):
+            with gr.Column(scale=0, min_width=FILENAME_COLUMNS[3]):
                 suffix = gr.Radio(
                     choices=[
                         "None",
@@ -599,7 +712,7 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                 custom_suffix = gr.Textbox(visible=False,
                                         label="Custom suffix to use:")
                 suffix.change(toggle_custom, suffix, custom_suffix, show_progress="hidden")
-            with gr.Column(scale=0, min_width=230):
+            with gr.Column(scale=0, min_width=FILENAME_COLUMNS[4]):
                 extension = gr.Radio(
                     choices=[KEEP_EXTENSION] + EXTENSIONS,
                     value=KEEP_EXTENSION,
@@ -620,15 +733,16 @@ with gr.Blocks(title="QR Image Renamer") as demo:
             datatype=["str", "number", "number", "str", "str"],
             interactive=True,
             max_height=550,
-            column_widths=["30%", "8%", "8%", "24%", "30%"],
+            column_widths=["28%", "11%", "11%", "22%", "28%"],
             static_columns=[0, 1, 2, 3],
             row_count=(0, "fixed"),  # rows come only from uploads; hides the add-row controls
+            visible=False,  # shown on upload; an empty table causes accessibility errors
         )
     with gr.Row(): # Image viewer
-        preview = gr.Image(label="Image preview", type="pil", height=800)
-    with gr.Accordion(label="Download", elem_classes=["spaced", "padded-accordion"]): # Settings dropdown
+        preview = gr.Image(label="Image preview", type="pil", height=800, visible=False)  # shown on upload
+    with gr.Accordion(label="Download", elem_id="download-settings", elem_classes=["spaced", "padded-accordion"]): # Settings dropdown
         with gr.Row():
-            with gr.Column(scale=0, min_width=400):
+            with gr.Column(scale=0, min_width=DOWNLOAD_COLUMNS[0]):
                 include_unparsed = gr.Radio(
                     label="Unreadable QRs",
                     info="Should images with no detectable or readable QR code be included (with their original filename) in the final download?",
@@ -639,17 +753,20 @@ with gr.Blocks(title="QR Image Renamer") as demo:
                     value="Include images with no parsed QR",
                     elem_classes="vertical-radio",
                 )
-            with gr.Column():
+            with gr.Column(scale=0, min_width=DOWNLOAD_COLUMNS[1]):
                 download_zip_name = gr.Textbox(
                     label="Output .zip name",
                     info="Filename to use for the final .zip file of renamed images.",
                     placeholder="renamed_images",
                     type="text",
-                    elem_classes="large-label",
+                    elem_classes="setting-text",
                 )
-            with gr.Column():
+        with gr.Row(elem_classes="centered-row"):
+            with gr.Column(scale=0, min_width=400):
                 prepare_btn = gr.Button("Prepare Download", variant="primary")
                 download_btn = gr.DownloadButton("Download Renamed Images", variant="primary", visible=False)
+
+    gr.HTML(FOOTER_HTML)
 
     upload.upload(
         fn=handle_upload,
@@ -686,22 +803,30 @@ with gr.Blocks(title="QR Image Renamer") as demo:
 
     demo.load(fn=show_system_info, inputs=None, outputs=None)
     demo.load(fn=show_signed_in_user, inputs=None, outputs=signed_in, show_progress="hidden")
+    demo.load(fn=start_session, inputs=None, outputs=session, show_progress="hidden").then(
+        fn=None, inputs=session, js="(session) => startSession(session)")
 
 if gr.NO_RELOAD:
     threading.Thread(target=_session_cleanup_loop, daemon=True).start()
 
+# Hide Gradio's own links at the bottom of the page
+FOOTER_LINKS = []
+
 # ASGI entry point for production servers, e.g. `hypercorn app:server`
-server = gr.mount_gradio_app(auth.add_auth(FastAPI()), demo, path="/", auth_dependency=auth.current_user,
-                             css=css, head=FONT_HEAD, theme=bi_theme)
+web = auth.add_auth(FastAPI())
+web.add_api_route("/session/keepalive/{key}", keepalive, include_in_schema=False)
+server = gr.mount_gradio_app(web, demo, path="/", auth_dependency=auth.current_user,
+                             css=css, head=PAGE_HEAD, theme=bi_theme, footer_links=FOOTER_LINKS)
 
 if __name__ == "__main__":
-    if auth.BYPASS_ORCID_AUTH:
-        # launch() serves Gradio alone, without sign-in, and supports hot reload via `gradio app.py`
+    if auth.BYPASS_ORCID_AUTH and os.getenv("GRADIO_WATCH_DIRS"):
+        # Hot reload via `gradio app.py` needs launch(), which serves Gradio alone: no sign-in or keep-alive
         demo.launch(server_name="0.0.0.0",
                     server_port=8080,
                     css=css,
-                    head=FONT_HEAD,
-                    theme=bi_theme)
+                    head=PAGE_HEAD,
+                    theme=bi_theme,
+                    footer_links=FOOTER_LINKS)
     else:
         from hypercorn.asyncio import serve
         from hypercorn.config import Config
